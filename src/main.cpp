@@ -231,6 +231,14 @@ namespace {
         bool autoReleased = false;   // v2.4: we released for you; your real release is swallowed
         bool autoClick = false;      // v2.80: click for you at the last moment when you didn't
         bool autoClicked = false;    // v2.80: we clicked for you; your own late click is swallowed
+        // v3.2.2 alternate click: each press of yours gets a second click 1/CPS later, like a
+        // second finger alternating with you (setting: Alternate Click, Alternate Click CPS)
+        bool altClick = false;
+        int altCps = 8;
+        int altAt = -1;          // tick the extra click goes in
+        int altPressAt = -1;     // (held at that moment: let go first, press on the next tick)
+        int altReleaseAt = -1;   // tick it lets go
+        bool altActive = false;  // the extra click is in: the game isn't put back to your button
         int autoClickTick = 0;       // v2.80: when that was
         PlayLayer* owner = nullptr;  // v2.86: the level the mod has set up (null while one loads)
         int spamGap = 16;            // v2.5.2: inputs closer than this (ticks) count toward wave spam
@@ -707,6 +715,72 @@ namespace {
 
     void readModeTicks();
 
+    // v3.2.2: click sounds, played straight through FMOD (own volume, any file)
+    struct ClickSounds {
+        bool on = false, release = true, autoplay = true;
+        std::string pack = "Mouse";
+        float volume = 0.7f;
+        std::unordered_map<std::string, FMOD::Sound*> cache;
+    } clickSnd;
+
+    void readClickSounds() {
+        auto* mod = Mod::get();
+        clickSnd.on = mod->getSettingValue<bool>("click-sounds");
+        clickSnd.release = mod->getSettingValue<bool>("click-sound-release");
+        clickSnd.autoplay = mod->getSettingValue<bool>("click-sound-autoplay");
+        clickSnd.volume = static_cast<float>(std::clamp<int64_t>(mod->getSettingValue<int64_t>("click-sound-volume"), 0, 100)) / 100.f;
+        clickSnd.pack = mod->getSettingValue<std::string>("click-sound-pack");
+    }
+
+    std::string clickSoundPath(bool down) {
+        if (clickSnd.pack == "Custom") {
+            for (char const* ext : { ".ogg", ".mp3", ".wav" }) {
+                auto f = Mod::get()->getConfigDir() / (std::string(down ? "click-down" : "click-up") + ext);
+                std::error_code ec;
+                if (std::filesystem::exists(f, ec)) {
+                    return f.string();
+                }
+            }
+            return "";
+        }
+        std::string name = clickSnd.pack;
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        auto file = fmt::format("{}/cbf-{}-{}.ogg", Mod::get()->getID(), name, down ? "down" : "up");
+        return CCFileUtils::get()->fullPathForFilename(file.c_str(), false);
+    }
+
+    void playClickSound(bool down, bool fromAutoplay) {
+        if (!clickSnd.on || clickSnd.volume <= 0.f || (!down && !clickSnd.release) || (fromAutoplay && !clickSnd.autoplay)) {
+            return;
+        }
+        auto* engine = FMODAudioEngine::sharedEngine();
+        if (!engine || !engine->m_system) {
+            return;
+        }
+        auto path = clickSoundPath(down);
+        if (path.empty()) {
+            return;
+        }
+        FMOD::Sound* sound = nullptr;
+        if (auto it = clickSnd.cache.find(path); it != clickSnd.cache.end()) {
+            sound = it->second;
+        }
+        else {
+            if (engine->m_system->createSound(path.c_str(), FMOD_DEFAULT | FMOD_CREATESAMPLE, nullptr, &sound) != FMOD_OK) {
+                sound = nullptr;
+            }
+            clickSnd.cache[path] = sound;  // a missing file isn't tried again every click
+        }
+        if (!sound) {
+            return;
+        }
+        FMOD::Channel* channel = nullptr;
+        if (engine->m_system->playSound(sound, nullptr, true, &channel) == FMOD_OK && channel) {
+            channel->setVolume(clickSnd.volume * (down ? 1.f : 0.75f));
+            channel->setPaused(false);
+        }
+    }
+
     void readSettings() {
         auto* mod = Mod::get();
         buf.smart = mod->getSettingValue<bool>("smart-prediction");
@@ -722,6 +796,9 @@ namespace {
         buf.avoidMovers = mod->getSettingValue<bool>("avoid-moving-objects");
         buf.autoRelease = mod->getSettingValue<bool>("wave-auto-release");
         buf.autoClick = mod->getSettingValue<bool>("auto-click");
+        buf.altClick = mod->getSettingValue<bool>("alt-click");
+        buf.altCps = static_cast<int>(std::clamp<int64_t>(mod->getSettingValue<int64_t>("alt-click-cps"), 2, 30));
+        readClickSounds();
         buf.autoWindow = static_cast<int>(mod->getSettingValue<int64_t>("auto-release-window"));
         buf.driftCheck = mod->getSettingValue<bool>("drift-check");
         buf.spamGap = static_cast<int>(mod->getSettingValue<int64_t>("wave-spam-gap"));
@@ -789,6 +866,25 @@ namespace {
     // the game is already dropping frames. v2.75 also capped every click at 45% of a frame:
     // at 240+ fps that was 2 ms, too short for a long cube jump's search (Penumbral's first
     // jump: only +1..+5 delays were ever tried, so most clicks got no save).
+    // v3.2.2: search time is also counted per rendered frame. Several clicks in one frame (wave
+    // spam, press + release) each got the full budget, and at 240+ FPS one budget was already
+    // longer than the frame: every click dropped a frame. Now all of a frame's searches share
+    // about half a frame (at least 1.5 ms); a search that runs out goes on next tick (no-hitch).
+    unsigned frameSearchId = 0;
+    double frameSearchMs = 0.0;
+
+    double frameSearchLeft() {
+        auto* director = CCDirector::get();
+        unsigned id = director->getTotalFrames();
+        if (id != frameSearchId) {
+            frameSearchId = id;
+            frameSearchMs = 0.0;
+        }
+        double interval = director->getAnimationInterval() * 1000.0;
+        double cap = interval > 0.0 ? std::clamp(interval * 0.5, 1.5, 8.0) : 4.0;
+        return std::max(1.0, cap - frameSearchMs);
+    }
+
     void clickBudget() {
         double budget = buf.userBudget;
         if (buf.autoBudget) {
@@ -803,13 +899,14 @@ namespace {
             if (interval > 0.0 && frame > std::max(interval * 2.0, 20.0)) {
                 budget = std::min(budget, 4.0);
             }
+            budget = std::min(budget, frameSearchLeft());
         }
         buf.budgetMs = budget;
     }
 
     // v2.88 per-mode frames, kept in the mod's saved values (they start from your custom stage)
     constexpr char const* MODE_NAMES[] = { "Cube", "Ship", "Ball", "UFO", "Wave", "Robot", "Spider", "Swing" };
-    constexpr int MODE_TICKS_MAX = 40;  // 10 frames
+    constexpr int MODE_TICKS_MAX = 80;  // 20 frames (v3.2.2: was 10)
 
     void readModeTicks() {
         auto* mod = Mod::get();
@@ -878,8 +975,9 @@ namespace {
             return;
         }
         auto* layer = GameManager::get()->m_playLayer;
-        bool on = buf.enabled && buf.autoNormalRuns && (buf.autoRelease || buf.robotAutoRelease || buf.dashAutoRelease || buf.autoClick) &&
-            layer && !layer->m_isPracticeMode;
+        bool on = (buf.enabled && buf.autoNormalRuns && (buf.autoRelease || buf.robotAutoRelease || buf.dashAutoRelease || buf.autoClick) &&
+                      layer && !layer->m_isPracticeMode) ||
+            (buf.enabled && buf.altClick && layer);  // v3.2.2: the extra clicks aren't yours: always shown
         buf.autoTag->setVisible(on);
     }
 
@@ -984,6 +1082,8 @@ namespace {
         buf.rapid = 0;
         buf.autoReleased = false;
         buf.autoClicked = false;
+        buf.altAt = buf.altPressAt = buf.altReleaseAt = -1;
+        buf.altActive = false;
         buf.recordPath = nullptr;
         watched.clear();
         forgetMoveTriggers();
@@ -1854,6 +1954,13 @@ namespace {
         if (!buf.predictTriggers || triggerChecks.size() >= 16 || !layer || !layer->m_player1 || tickCount - attemptStartTick < st(60)) {
             return;
         }
+        // v3.2.2: a sample is enough for the self-check. It used to scan the whole target group on
+        // every move trigger (thousands of objects a step on effect-heavy levels, without a click)
+        static int lastStart = -1000000;
+        if (tickCount - lastStart < st(6) && tickCount >= lastStart) {
+            return;
+        }
+        lastStart = tickCount;
         bool rotate = t->m_objectID == 1346;
         if (!plainTrigger(t, rotate) || t->m_duration * 60.f < TICK) {
             return;
@@ -1864,7 +1971,11 @@ namespace {
         }
         float tickLength = buf.tickLength > 0.001f && buf.tickLength < 2.f ? buf.tickLength : TICK;
         double px = layer->m_player1->getPositionX();
+        int scanned = 0;
         for (auto* object : CCArrayExt<GameObject*>(group)) {
+            if (++scanned > 48) {
+                return;
+            }
             if (!object || object == t || object->m_isDecoration || object->m_objectType == GameObjectType::Decoration ||
                 object->m_positionX < px - 150.0 || object->m_positionX > px + 700.0) {
                 continue;
@@ -3079,6 +3190,8 @@ namespace {
         }
         ~ClickTimer() {
             clickTimed = false;
+            frameSearchLeft();  // starts a new count on a new frame
+            frameSearchMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - clickStart).count();
         }
     };
 
@@ -4494,7 +4607,7 @@ namespace {
         if (anyWave) {
             horizon = fullWaveHorizon(mini);
         }
-        int maxDelay = st(anyWave ? buf.ticksWave : (anyShip ? std::clamp(buf.shipMaxDelay, 0, 16) : buf.ticksAll));
+        int maxDelay = st(anyWave ? buf.ticksWave : (anyShip ? std::clamp(buf.shipMaxDelay, 0, MODE_TICKS_MAX) : buf.ticksAll));
         if (buf.lowLatency) {
             maxDelay = std::min(maxDelay, st(4));  // at most 1 frame (60 fps) of delay
         }
@@ -4967,7 +5080,7 @@ namespace online {
             while (true) {
                 if (Mod::get()->getSettingValue<bool>("online-players")) {
                     auto res = web::WebRequest()
-                        .timeout(std::chrono::seconds(10))
+                        .timeout(asp::Duration::fromSecs(10))
                         .userAgent("ClickBeforeFrames")
                         .header("Content-Type", "application/json")
                         .bodyString(body)
@@ -5026,7 +5139,7 @@ namespace online {
             }
             std::string url = fmt::format("{}/api/account?id={}", online::URL, online::id());
             std::thread([url] {
-                auto res = web::WebRequest().timeout(std::chrono::seconds(15)).userAgent("ClickBeforeFrames").getSync(url);
+                auto res = web::WebRequest().timeout(asp::Duration::fromSecs(15)).userAgent("ClickBeforeFrames").getSync(url);
                 Stats st;
                 if (res.ok()) {
                     if (auto j = res.json(); j.isOk()) {
@@ -5070,7 +5183,7 @@ namespace online {
             dirty = true;
             std::string body = fmt::format(R"({{"id":"{}"}})", online::id());
             std::thread([body] {
-                auto res = web::WebRequest().timeout(std::chrono::seconds(15)).userAgent("ClickBeforeFrames").header("Content-Type", "application/json")
+                auto res = web::WebRequest().timeout(asp::Duration::fromSecs(15)).userAgent("ClickBeforeFrames").header("Content-Type", "application/json")
                     .bodyString(body).postSync(std::string(online::URL) + "/api/link/start");
                 std::string c, url;
                 if (res.ok()) {
@@ -5095,7 +5208,7 @@ namespace online {
                 });
                 for (int i = 0; i < 200; ++i) {
                     std::this_thread::sleep_for(std::chrono::seconds(3));
-                    auto p = web::WebRequest().timeout(std::chrono::seconds(10)).userAgent("ClickBeforeFrames")
+                    auto p = web::WebRequest().timeout(asp::Duration::fromSecs(10)).userAgent("ClickBeforeFrames")
                         .getSync(fmt::format("{}/api/link/poll?code={}", online::URL, c));
                     if (!p.ok()) {
                         continue;
@@ -6040,7 +6153,7 @@ namespace online {
 
     // the page's data: <script data-page="app" type="application/json">{...}</script>
     std::optional<matjson::Value> hyperbolusPage(std::string const& url) {
-        auto res = web::WebRequest().timeout(std::chrono::seconds(20)).userAgent("ClickBeforeFrames").getSync(url);
+        auto res = web::WebRequest().timeout(asp::Duration::fromSecs(20)).userAgent("ClickBeforeFrames").getSync(url);
         if (!res.ok()) {
             return std::nullopt;
         }
@@ -6084,7 +6197,7 @@ namespace online {
             for (int page = 1; page <= std::min(last, 8); ++page) {
                 // test 71: Hyperbolus's own API (the level page's data before)
                 std::optional<matjson::Value> data;
-                auto api = web::WebRequest().timeout(std::chrono::seconds(20)).userAgent("ClickBeforeFrames")
+                auto api = web::WebRequest().timeout(asp::Duration::fromSecs(20)).userAgent("ClickBeforeFrames")
                     .getSync(fmt::format("https://hyperbolus.net/api/macros?level_id={}&format=gdr&page={}", levelId, page));
                 if (api.ok()) {
                     if (auto j = api.json(); j.isOk()) {
@@ -6145,7 +6258,7 @@ namespace online {
                 };
                 std::string want = norm(levelName);
                 std::string base = "https://raw.githubusercontent.com/downupstudio/macrodash/main/";
-                auto idx = web::WebRequest().timeout(std::chrono::seconds(15)).userAgent("ClickBeforeFrames").getSync(base + "macros-data.js");
+                auto idx = web::WebRequest().timeout(asp::Duration::fromSecs(15)).userAgent("ClickBeforeFrames").getSync(base + "macros-data.js");
                 if (idx.ok() && !want.empty()) {
                     std::string js = idx.string().unwrapOr("");
                     auto field = [](std::string const& chunk, std::string const& key) -> std::string {
@@ -6184,7 +6297,7 @@ namespace online {
                         q += fmt::format("%{:02X}", c);
                     }
                 }
-                auto res = web::WebRequest().timeout(std::chrono::seconds(15)).userAgent("ClickBeforeFrames")
+                auto res = web::WebRequest().timeout(asp::Duration::fromSecs(15)).userAgent("ClickBeforeFrames")
                     .getSync(fmt::format("https://astral-api.gwddos.workers.dev/api/macros?page=1&limit=50&search={}", q));
                 if (res.ok()) {
                     if (auto j = res.json(); j.isOk() && j.unwrap()["macros"].isArray()) {
@@ -6239,7 +6352,7 @@ namespace online {
                     ++skippedBad;
                     continue;
                 }
-                auto file = web::WebRequest().timeout(std::chrono::seconds(60)).userAgent("ClickBeforeFrames").followRedirects(true).getSync(o.url);
+                auto file = web::WebRequest().timeout(asp::Duration::fromSecs(60)).userAgent("ClickBeforeFrames").followRedirects(true).getSync(o.url);
                 if (!file.ok()) {
                     continue;
                 }
@@ -6347,7 +6460,7 @@ namespace online {
     std::vector<MacroChoice> listMacroChoices(int levelId, std::string const& levelName, std::string const& print, int myTps) {
         std::vector<MacroChoice> out;
         auto get = [](std::string const& url) {
-            return web::WebRequest().timeout(std::chrono::seconds(15)).userAgent("ClickBeforeFrames").followRedirects(true).getSync(url);
+            return web::WebRequest().timeout(asp::Duration::fromSecs(15)).userAgent("ClickBeforeFrames").followRedirects(true).getSync(url);
         };
         // the global brain
         if (!std::string_view(online::URL).empty() && !print.empty()) {
@@ -6489,7 +6602,7 @@ namespace online {
         std::filesystem::path dir = macroDir();
         OnlineMacro o = c.o;
         std::thread([levelId, o, dir] {
-            auto file = web::WebRequest().timeout(std::chrono::seconds(60)).userAgent("ClickBeforeFrames").followRedirects(true).getSync(o.url);
+            auto file = web::WebRequest().timeout(asp::Duration::fromSecs(60)).userAgent("ClickBeforeFrames").followRedirects(true).getSync(o.url);
             if (!file.ok()) {
                 queueInMainThread([o] { say("autoplay: couldn't download {} from {}", o.file, o.source); });
                 return;
@@ -6548,7 +6661,7 @@ namespace online {
         }
         bool autoTps = Mod::get()->getSettingValue<bool>("macro-auto-tps");
         std::thread([levelId, print, tps, skip, forceTps, autoTps] {
-            auto res = web::WebRequest().timeout(std::chrono::seconds(15)).userAgent("ClickBeforeFrames")
+            auto res = web::WebRequest().timeout(asp::Duration::fromSecs(15)).userAgent("ClickBeforeFrames")
                 .getSync(fmt::format("{}/api/runs?level={}&hash={}&tps={}{}", online::URL, levelId, print, tps, skip.empty() ? "" : "&skip=" + skip));
             std::optional<Macro> got;
             int confirms = 0, replays = 0, fails = 0;
@@ -7279,7 +7392,7 @@ namespace online {
         autoplay.brainReported = true;
         std::string body = fmt::format(R"({{"id":"{}","key":"{}","ok":{}}})", online::id(), autoplay.brainKey, ok ? "true" : "false");
         std::thread([body] {
-            (void)web::WebRequest().timeout(std::chrono::seconds(15)).userAgent("ClickBeforeFrames").header("Content-Type", "application/json")
+            (void)web::WebRequest().timeout(asp::Duration::fromSecs(15)).userAgent("ClickBeforeFrames").header("Content-Type", "application/json")
                 .bodyString(body).postSync(std::string(online::URL) + "/api/runs/result");
         }).detach();
     }
@@ -7314,7 +7427,7 @@ namespace online {
         size_t n = autoplay.runFlips.size();
         size_t pos = autoplay.runFixes.size();
         std::thread([body, n, pos] {
-            auto res = web::WebRequest().timeout(std::chrono::seconds(20)).userAgent("ClickBeforeFrames").header("Content-Type", "application/json")
+            auto res = web::WebRequest().timeout(asp::Duration::fromSecs(20)).userAgent("ClickBeforeFrames").header("Content-Type", "application/json")
                 .bodyString(body).postSync(std::string(online::URL) + "/api/runs");
             bool confirmed = res.ok() && res.string().unwrapOr("").find("\"confirmed\":true") != std::string::npos;
             queueInMainThread([ok = res.ok(), confirmed, n, pos] {
@@ -10474,10 +10587,55 @@ namespace online {
         }
     }
 
+    // v3.2.2 alternate click: in at its tick (let go first if the button is down, press on the
+    // next one), held for your usual hold but at most half the gap, then back to your button
+    void stepAltClick(PlayLayer* layer, PlayerObject* player) {
+        // wave and ship only: left them (a portal) before it went in: no extra click
+        if (buf.altAt >= 0 && !player->m_isDart && !player->m_isShip) {
+            buf.altAt = -1;
+        }
+        if (!buf.altClick || player->m_isDead) {
+            if (buf.altActive) {
+                buf.altActive = false;
+                buf.altAt = buf.altPressAt = buf.altReleaseAt = -1;
+            }
+            return;
+        }
+        int gap = std::max(2, st(240 / std::max(2, buf.altCps)));
+        auto pressNow = [&] {
+            sendButton(layer, true);
+            buf.altActive = true;
+            buf.altReleaseAt = tickCount + std::clamp(holdEstimate(), 1, std::max(1, gap / 2));
+        };
+        if (buf.altAt >= 0 && tickCount >= buf.altAt) {
+            buf.altAt = -1;
+            if (buf.appliedInput) {
+                sendButton(layer, false);
+                buf.altActive = true;
+                buf.altPressAt = tickCount + 1;
+            }
+            else {
+                pressNow();
+            }
+        }
+        else if (buf.altPressAt >= 0 && tickCount >= buf.altPressAt) {
+            buf.altPressAt = -1;
+            pressNow();
+        }
+        else if (buf.altReleaseAt >= 0 && tickCount >= buf.altReleaseAt) {
+            buf.altReleaseAt = -1;
+            buf.altActive = false;
+            if (buf.appliedInput != buf.realInput) {
+                sendButton(layer, buf.realInput);
+            }
+        }
+    }
+
     void deliverPending(PlayLayer* layer, PlayerObject* player) {
         if (buf.sinceInput <= 998) {
             ++buf.sinceInput;
         }
+        stepAltClick(layer, player);
         // v2.85: nothing is sent to the game while you're dead (a press then carried over into
         // the next attempt)
         if (player->m_isDead) {
@@ -10492,7 +10650,7 @@ namespace online {
         if (!buf.shipBuffer && (player->m_isShip || (dual && layer->m_player2->m_isShip))) {
             resetPending();
             buf.autoReleased = false;
-            if (buf.appliedInput != buf.realInput) {
+            if (buf.appliedInput != buf.realInput && !buf.altActive) {
                 sendButton(layer, buf.realInput);
             }
             return;
@@ -10508,7 +10666,7 @@ namespace online {
             buf.autoClicked = false;
         }
         if (buf.queue.empty()) {
-            if (buf.appliedInput != buf.realInput && !buf.autoReleased && !buf.autoClicked) {
+            if (buf.appliedInput != buf.realInput && !buf.autoReleased && !buf.autoClicked && !buf.altActive) {
                 sendButton(layer, buf.realInput);
             }
             tryAutoRelease(layer, player);
@@ -10550,6 +10708,518 @@ namespace online {
 // v3.0 menu: a sidebar (CBF logo, Log / Stage / Modes / Tools, theme picker, platform), a header
 // with the stage chip, a footer with the settings gear. Settings and Tuning are pages of their own
 // with a Done button. Everything is drawn in code (CCDrawNode), so it looks the same everywhere.
+// v3.2.2: shared configs. Your settings (the buffer's, not autoplay's or personal ones like the
+// keybinds) go up to the CBF site with a name; anyone can load them. Loading keeps a copy of your
+// own first ("Restore Mine").
+namespace configs {
+    enum class K { Bool, Int, Float, Str };
+    struct Key {
+        char const* key;
+        K kind;
+        double lo, hi;
+        char const* options;
+    };
+    constexpr Key KEYS[] = {
+        { "custom-ticks", K::Int, 1.0, 80.0, "" },
+        { "custom-wave-ticks", K::Int, 0.0, 80.0, "" },
+        { "sim-budget-ms", K::Float, 1.0, 30.0, "" },
+        { "smart-prediction", K::Bool, 0.0, 0.0, "" },
+        { "ground-horizon", K::Int, 48.0, 240.0, "" },
+        { "practice-only", K::Bool, 0.0, 0.0, "" },
+        { "wave-horizon", K::Int, 20.0, 160.0, "" },
+        { "orb-assume-hit", K::Bool, 0.0, 0.0, "" },
+        { "orb-try-both", K::Bool, 0.0, 0.0, "" },
+        { "avoid-moving-objects", K::Bool, 0.0, 0.0, "" },
+        { "wave-auto-release", K::Bool, 0.0, 0.0, "" },
+        { "auto-release-window", K::Int, 2.0, 24.0, "" },
+        { "wave-spam-gap", K::Int, 4.0, 40.0, "" },
+        { "wave-spam-streak", K::Int, 2.0, 6.0, "" },
+        { "orb-align", K::Bool, 0.0, 0.0, "" },
+        { "orb-align-ticks", K::Int, 1.0, 64.0, "" },
+        { "wave-v46", K::Bool, 0.0, 0.0, "" },
+        { "wave-safety-margin", K::Bool, 0.0, 0.0, "" },
+        { "orb-align-ground", K::Bool, 0.0, 0.0, "" },
+        { "full-ghost-state", K::Bool, 0.0, 0.0, "" },
+        { "robot-smart", K::Bool, 0.0, 0.0, "" },
+        { "robot-auto-release", K::Bool, 0.0, 0.0, "" },
+        { "auto-click", K::Bool, 0.0, 0.0, "" },
+        { "alt-click", K::Bool, 0.0, 0.0, "" },
+        { "alt-click-cps", K::Int, 2.0, 30.0, "" },
+        { "click-sounds", K::Bool, 0.0, 0.0, "" },
+        { "click-sound-pack", K::Str, 0.0, 0.0, "Mouse|Soft|Keyboard|Pop|Custom" },
+        { "click-sound-volume", K::Int, 0.0, 100.0, "" },
+        { "click-sound-release", K::Bool, 0.0, 0.0, "" },
+        { "click-sound-autoplay", K::Bool, 0.0, 0.0, "" },
+        { "level-memory", K::Bool, 0.0, 0.0, "" },
+        { "auto-release-normal-runs", K::Bool, 0.0, 0.0, "" },
+        { "spider-smart", K::Bool, 0.0, 0.0, "" },
+        { "dash-auto-release", K::Bool, 0.0, 0.0, "" },
+        { "ship-buffer", K::Bool, 0.0, 0.0, "" },
+        { "ship-max-delay", K::Int, 0.0, 80.0, "" },
+        { "orb-timing", K::Bool, 0.0, 0.0, "" },
+        { "cube-late-crash", K::Int, 0.0, 240.0, "" },
+        { "predict-moving-objects", K::Bool, 0.0, 0.0, "" },
+        { "predict-move-triggers", K::Bool, 0.0, 0.0, "" },
+        { "no-hitch-searches", K::Bool, 0.0, 0.0, "" },
+        { "plan-next-click", K::Bool, 0.0, 0.0, "" },
+        { "robust-saves", K::Bool, 0.0, 0.0, "" },
+        { "ignore-touching-hazards", K::Bool, 0.0, 0.0, "" },
+        { "cbf-sync", K::Bool, 0.0, 0.0, "" },
+        { "low-latency", K::Bool, 0.0, 0.0, "" },
+        { "ufo-smart", K::Bool, 0.0, 0.0, "" },
+        { "more-time-death-spots", K::Bool, 0.0, 0.0, "" },
+        { "ship-spam-gap", K::Int, 2.0, 40.0, "" },
+        { "ball-smart", K::Bool, 0.0, 0.0, "" },
+        { "swing-smart", K::Bool, 0.0, 0.0, "" },
+        { "training-mode", K::Bool, 0.0, 0.0, "" },
+        { "death-heatmap", K::Bool, 0.0, 0.0, "" },
+        { "save-ding", K::Bool, 0.0, 0.0, "" },
+        { "performance-mode", K::Bool, 0.0, 0.0, "" },
+        { "predict-through-portals", K::Bool, 0.0, 0.0, "" },
+        { "auto-budget", K::Bool, 0.0, 0.0, "" },
+    };
+
+    matjson::Value collect() {
+        auto* mod = Mod::get();
+        auto v = matjson::Value::object();
+        for (auto const& k : KEYS) {
+            switch (k.kind) {
+                case K::Bool: v[k.key] = mod->getSettingValue<bool>(k.key); break;
+                case K::Int: v[k.key] = mod->getSettingValue<int64_t>(k.key); break;
+                case K::Float: v[k.key] = mod->getSettingValue<double>(k.key); break;
+                case K::Str: v[k.key] = std::string(mod->getSettingValue<std::string>(k.key)); break;
+            }
+        }
+        v["sv-stage"] = buf.stage;
+        v["sv-per-mode"] = buf.perMode;
+        for (int i = 0; i < 8; ++i) {
+            v[fmt::format("sv-mode-ticks-{}", i)] = buf.modeTicks[i];
+        }
+        v["sv-mode-off"] = static_cast<int>(buf.modeOff);
+        return v;
+    }
+
+    // sets what it knows, skips anything else; returns how many were set
+    int apply(matjson::Value const& v) {
+        if (!v.isObject()) {
+            return 0;
+        }
+        auto* mod = Mod::get();
+        int n = 0;
+        for (auto const& k : KEYS) {
+            if (!v.contains(k.key)) {
+                continue;
+            }
+            auto const& x = v[k.key];
+            switch (k.kind) {
+                case K::Bool:
+                    if (auto b = x.asBool(); b.isOk()) {
+                        mod->setSettingValue<bool>(k.key, b.unwrap());
+                        ++n;
+                    }
+                    break;
+                case K::Int:
+                    if (auto d = x.asDouble(); d.isOk()) {
+                        double c = k.hi > k.lo ? std::clamp(d.unwrap(), k.lo, k.hi) : d.unwrap();
+                        mod->setSettingValue<int64_t>(k.key, static_cast<int64_t>(std::llround(c)));
+                        ++n;
+                    }
+                    break;
+                case K::Float:
+                    if (auto d = x.asDouble(); d.isOk()) {
+                        mod->setSettingValue<double>(k.key, k.hi > k.lo ? std::clamp(d.unwrap(), k.lo, k.hi) : d.unwrap());
+                        ++n;
+                    }
+                    break;
+                case K::Str:
+                    if (auto s = x.asString(); s.isOk()) {
+                        std::string val = s.unwrap();
+                        std::string opts = std::string("|") + k.options + "|";
+                        if (!val.empty() && val.find('|') == std::string::npos && (std::string_view(k.options).empty() || opts.find("|" + val + "|") != std::string::npos)) {
+                            mod->setSettingValue<std::string>(k.key, val);
+                            ++n;
+                        }
+                    }
+                    break;
+            }
+        }
+        if (v.contains("sv-per-mode")) {
+            buf.perMode = v["sv-per-mode"].asBool().unwrapOr(buf.perMode);
+        }
+        for (int i = 0; i < 8; ++i) {
+            auto key = fmt::format("sv-mode-ticks-{}", i);
+            if (v.contains(key)) {
+                buf.modeTicks[i] = std::clamp(static_cast<int>(v[key].asInt().unwrapOr(buf.modeTicks[i])), 0, MODE_TICKS_MAX);
+            }
+        }
+        if (v.contains("sv-mode-off")) {
+            buf.modeOff = static_cast<uint32_t>(v["sv-mode-off"].asInt().unwrapOr(buf.modeOff)) & 0xffffu;
+        }
+        saveModeTicks();
+        if (v.contains("sv-stage")) {
+            buf.stage = std::clamp(static_cast<int>(v["sv-stage"].asInt().unwrapOr(buf.stage)), 0, STAGE_COUNT - 1);
+        }
+        cycleStage(0);  // applies the stage and reads every setting again
+        refreshWatermark();
+        refreshPanel();
+        return n;
+    }
+
+    struct Entry {
+        int cid = 0;
+        std::string name, author, notes, version;
+        int uses = 0;
+        bool mine = false;
+    };
+
+    std::string api(std::string const& path) {
+        return std::string(online::URL) + path;
+    }
+}
+
+class ConfigPicker : public geode::Popup {
+    std::vector<configs::Entry> m_list;
+    CCLabelBMFont* m_status = nullptr;
+    geode::ScrollLayer* m_scroll = nullptr;
+    CCNode* m_view = nullptr;
+    CCMenu* m_top = nullptr;
+    geode::TextInput* m_name = nullptr;
+    geode::TextInput* m_notes = nullptr;
+    std::string m_sort = "top";
+    bool m_busy = false;
+    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
+
+    static constexpr float PW = 420.f, PH = 270.f;
+
+public:
+    ~ConfigPicker() override { *m_alive = false; }
+
+    static ConfigPicker* create() {
+        auto* ret = new ConfigPicker();
+        if (ret->init()) {
+            ret->autorelease();
+            return ret;
+        }
+        delete ret;
+        return nullptr;
+    }
+
+    bool init() {
+        if (!Popup::init(PW, PH, "GJ_square01.png")) {
+            return false;
+        }
+        this->setTitle("Configs");
+        m_top = CCMenu::create();
+        m_top->setPosition({ 0.f, 0.f });
+        m_mainLayer->addChild(m_top, 5);
+        auto add = [&](char const* text, SEL_MenuHandler sel, float x, int tag, bool gold) {
+            auto* spr = ButtonSprite::create(text, gold ? "goldFont.fnt" : "bigFont.fnt", gold ? "GJ_button_01.png" : "GJ_button_04.png", 0.55f);
+            spr->setScale(0.7f);
+            auto* b = CCMenuItemSpriteExtra::create(spr, this, sel);
+            b->setTag(tag);
+            b->setPosition({ x, PH - 48.f });
+            m_top->addChild(b);
+        };
+        add("Most Used", menu_selector(ConfigPicker::onSort), 62.f, 0, false);
+        add("Newest", menu_selector(ConfigPicker::onSort), 150.f, 1, false);
+        add("Share Yours", menu_selector(ConfigPicker::onShareView), 252.f, 0, true);
+        if (Mod::get()->getSavedValue<bool>("config-backup-have", false)) {
+            add("Restore Mine", menu_selector(ConfigPicker::onRestore), 358.f, 0, false);
+        }
+        m_status = CCLabelBMFont::create("", "chatFont.fnt");
+        m_status->setScale(0.7f);
+        m_status->setPosition({ PW / 2.f, PH / 2.f - 20.f });
+        m_mainLayer->addChild(m_status, 4);
+        loadList();
+        return true;
+    }
+
+    void clearView() {
+        if (m_view) {
+            m_view->removeFromParent();
+            m_view = nullptr;
+        }
+        m_scroll = nullptr;
+        m_name = m_notes = nullptr;
+    }
+
+    void say(std::string const& text) {
+        m_status->setString(text.c_str());
+        m_status->limitLabelWidth(PW - 40.f, 0.7f, 0.2f);
+        m_status->setVisible(!text.empty());
+    }
+
+    void loadList() {
+        clearView();
+        say("Loading the shared configs...");
+        if (std::string_view(online::URL).empty()) {
+            say("The CBF site isn't set up in this build.");
+            return;
+        }
+        auto alive = m_alive;
+        std::string url = configs::api(fmt::format("/api/configs?sort={}&id={}", m_sort, online::id()));
+        std::thread([alive, url, this] {
+            auto res = web::WebRequest().timeout(asp::Duration::fromSecs(15)).userAgent("ClickBeforeFrames").getSync(url);
+            std::vector<configs::Entry> list;
+            bool ok = false;
+            if (res.ok()) {
+                if (auto j = res.json(); j.isOk() && j.unwrap()["configs"].isArray()) {
+                    ok = true;
+                    for (auto const& c : j.unwrap()["configs"]) {
+                        configs::Entry e;
+                        e.cid = static_cast<int>(c["cid"].asInt().unwrapOr(0));
+                        e.name = c["name"].asString().unwrapOr("?");
+                        e.author = c["author"].asString().unwrapOr("?");
+                        e.notes = c["notes"].asString().unwrapOr("");
+                        e.version = c["version"].asString().unwrapOr("");
+                        e.uses = static_cast<int>(c["uses"].asInt().unwrapOr(0));
+                        e.mine = c["mine"].asBool().unwrapOr(false);
+                        if (e.cid > 0) {
+                            list.push_back(e);
+                        }
+                    }
+                }
+            }
+            queueInMainThread([alive, list, ok, this] {
+                if (*alive) {
+                    showList(list, ok);
+                }
+            });
+        }).detach();
+    }
+
+    void showList(std::vector<configs::Entry> const& list, bool ok) {
+        clearView();
+        m_list = list;
+        if (!ok) {
+            say("Couldn't reach the CBF site.");
+            return;
+        }
+        if (m_list.empty()) {
+            say("No configs shared yet. Be the first: Share Yours.");
+            return;
+        }
+        say("");
+        float vw = PW - 30.f, vh = PH - 80.f, rowH = 38.f;
+        m_scroll = geode::ScrollLayer::create({ vw, vh });
+        m_scroll->setPosition({ 15.f, 14.f });
+        m_mainLayer->addChild(m_scroll);
+        m_view = m_scroll;
+        float total = std::max(vh, rowH * m_list.size());
+        m_scroll->m_contentLayer->setContentSize({ vw, total });
+        auto* menu = CCMenu::create();
+        menu->setPosition({ 0.f, 0.f });
+        menu->setContentSize({ vw, total });
+        m_scroll->m_contentLayer->addChild(menu);
+        for (size_t i = 0; i < m_list.size(); ++i) {
+            auto const& c = m_list[i];
+            float y = total - rowH * (i + 0.5f);
+            auto* t = CCLabelBMFont::create(c.name.c_str(), "bigFont.fnt");
+            t->setAnchorPoint({ 0.f, 0.5f });
+            t->setPosition({ 4.f, y + 7.f });
+            t->limitLabelWidth(vw - (c.mine ? 130.f : 80.f), 0.45f, 0.1f);
+            menu->addChild(t);
+            std::string sub = fmt::format("by {}  -  {} use{}", c.author, c.uses, c.uses == 1 ? "" : "s");
+            if (!c.version.empty()) sub += "  -  " + c.version;
+            if (!c.notes.empty()) sub += "  -  " + c.notes;
+            auto* s = CCLabelBMFont::create(sub.c_str(), "chatFont.fnt");
+            s->setAnchorPoint({ 0.f, 0.5f });
+            s->setPosition({ 4.f, y - 8.f });
+            s->limitLabelWidth(vw - (c.mine ? 130.f : 80.f), 0.55f, 0.1f);
+            s->setColor({ 200, 200, 220 });
+            menu->addChild(s);
+            auto* spr = ButtonSprite::create("Load", "goldFont.fnt", "GJ_button_01.png", 0.6f);
+            auto* b = CCMenuItemSpriteExtra::create(spr, this, menu_selector(ConfigPicker::onLoad));
+            b->setTag(static_cast<int>(i));
+            b->setPosition({ vw - 32.f, y });
+            menu->addChild(b);
+            if (c.mine) {
+                auto* dspr = ButtonSprite::create("Delete", "bigFont.fnt", "GJ_button_06.png", 0.5f);
+                dspr->setScale(0.7f);
+                auto* d = CCMenuItemSpriteExtra::create(dspr, this, menu_selector(ConfigPicker::onDelete));
+                d->setTag(static_cast<int>(i));
+                d->setPosition({ vw - 88.f, y });
+                menu->addChild(d);
+            }
+        }
+        m_scroll->scrollToTop();
+    }
+
+    void onSort(CCObject* sender) {
+        m_sort = sender->getTag() == 1 ? "new" : "top";
+        loadList();
+    }
+
+    void onLoad(CCObject* sender) {
+        int i = sender->getTag();
+        if (m_busy || i < 0 || i >= static_cast<int>(m_list.size())) {
+            return;
+        }
+        auto c = m_list[i];
+        Ref<ConfigPicker> self = this;
+        createQuickPopup("Load config", fmt::format("Use <cy>{}</c> by <cg>{}</c>?\nYour settings are kept: <cj>Restore Mine</c> puts them back.", c.name, c.author),
+            "Cancel", "Load", [self, c](FLAlertLayer*, bool yes) {
+                if (yes) {
+                    self->fetchAndApply(c);
+                }
+            });
+    }
+
+    void fetchAndApply(configs::Entry c) {
+        m_busy = true;
+        say(fmt::format("Loading {}...", c.name));
+        auto alive = m_alive;
+        std::string url = configs::api(fmt::format("/api/configs/get?cid={}", c.cid));
+        std::thread([alive, url, c, this] {
+            auto res = web::WebRequest().timeout(asp::Duration::fromSecs(15)).userAgent("ClickBeforeFrames").getSync(url);
+            std::optional<matjson::Value> data;
+            if (res.ok()) {
+                if (auto j = res.json(); j.isOk() && j.unwrap()["data"].isObject()) {
+                    data = j.unwrap()["data"];
+                }
+            }
+            queueInMainThread([alive, data, c, this] {
+                if (!data) {
+                    if (*alive) {
+                        m_busy = false;
+                        say("Couldn't load it.");
+                    }
+                    return;
+                }
+                if (!Mod::get()->getSavedValue<bool>("config-backup-have", false)) {
+                    Mod::get()->setSavedValue("config-backup", configs::collect());
+                    Mod::get()->setSavedValue("config-backup-have", true);
+                }
+                int n = configs::apply(*data);
+                Notification::create(fmt::format("Config loaded: {} ({} settings)", c.name, n), NotificationIcon::Success)->show();
+                if (*alive) {
+                    m_busy = false;
+                    this->onClose(nullptr);
+                }
+            });
+        }).detach();
+    }
+
+    void onRestore(CCObject*) {
+        auto v = Mod::get()->getSavedValue<matjson::Value>("config-backup");
+        Ref<ConfigPicker> self = this;
+        createQuickPopup("Restore Mine", "Put back the settings you had before loading a config?", "Cancel", "Restore", [self, v](FLAlertLayer*, bool yes) {
+            if (!yes) {
+                return;
+            }
+            configs::apply(v);
+            Mod::get()->setSavedValue("config-backup-have", false);
+            Notification::create("Your settings are back", NotificationIcon::Success)->show();
+            self->onClose(nullptr);
+        });
+    }
+
+    void onDelete(CCObject* sender) {
+        int i = sender->getTag();
+        if (m_busy || i < 0 || i >= static_cast<int>(m_list.size())) {
+            return;
+        }
+        auto c = m_list[i];
+        Ref<ConfigPicker> self = this;
+        createQuickPopup("Delete config", fmt::format("Delete <cy>{}</c> from the site?", c.name), "Cancel", "Delete", [self, c](FLAlertLayer*, bool yes) {
+            if (yes) {
+                self->post("/api/configs/delete", fmt::format(R"({{"id":"{}","cid":{}}})", online::id(), c.cid), "Deleted.");
+            }
+        });
+    }
+
+    void onShareView(CCObject*) {
+        clearView();
+        say("");
+        auto* node = CCNode::create();
+        m_mainLayer->addChild(node, 3);
+        m_view = node;
+        auto text = [&](std::string const& s, float y, float scale, ccColor3B color) {
+            auto* l = CCLabelBMFont::create(s.c_str(), "chatFont.fnt");
+            l->setPosition({ PW / 2.f, y });
+            l->setScale(scale);
+            l->limitLabelWidth(PW - 40.f, scale, 0.2f);
+            l->setColor(color);
+            node->addChild(l);
+        };
+        if (!account::isLinked()) {
+            text("Link this game to your Discord first:", PH / 2.f + 10.f, 0.8f, { 255, 255, 255 });
+            text("open the CBF menu > Account > Link with Discord.", PH / 2.f - 10.f, 0.7f, { 200, 200, 220 });
+            return;
+        }
+        text("Your current settings (stage, frames, switches, click sounds)", PH - 78.f, 0.65f, { 200, 200, 220 });
+        text("go up with your Discord name. Same name again = update it.", PH - 92.f, 0.65f, { 200, 200, 220 });
+        m_name = geode::TextInput::create(PW - 80.f, "Name (like: Wave god 240hz)");
+        m_name->setMaxCharCount(32);
+        m_name->setCommonFilter(CommonFilter::Any);
+        m_name->setPosition({ PW / 2.f, PH - 122.f });
+        node->addChild(m_name);
+        m_notes = geode::TextInput::create(PW - 80.f, "Notes (optional: what it's good for)");
+        m_notes->setMaxCharCount(140);
+        m_notes->setCommonFilter(CommonFilter::Any);
+        m_notes->setPosition({ PW / 2.f, PH - 160.f });
+        node->addChild(m_notes);
+        auto* menu = CCMenu::create();
+        menu->setPosition({ 0.f, 0.f });
+        node->addChild(menu);
+        auto* spr = ButtonSprite::create("Publish", "goldFont.fnt", "GJ_button_01.png", 0.8f);
+        auto* b = CCMenuItemSpriteExtra::create(spr, this, menu_selector(ConfigPicker::onPublish));
+        b->setPosition({ PW / 2.f, 40.f });
+        menu->addChild(b);
+    }
+
+    void onPublish(CCObject*) {
+        if (m_busy || !m_name) {
+            return;
+        }
+        std::string name = std::string(m_name->getString());
+        std::string notes = m_notes ? std::string(m_notes->getString()) : std::string();
+        if (name.size() < 2) {
+            Notification::create("Give it a name first", NotificationIcon::Warning)->show();
+            return;
+        }
+        auto body = matjson::Value::object();
+        body["id"] = online::id();
+        body["name"] = name;
+        body["notes"] = notes;
+        body["data"] = configs::collect();
+        body["version"] = Mod::get()->getVersion().toVString();
+        body["platform"] = std::string(online::platform());
+        post("/api/configs", body.dump(matjson::NO_INDENTATION), "Published! It's on the list now.");
+    }
+
+    void post(std::string const& path, std::string const& body, std::string const& done) {
+        m_busy = true;
+        say("Sending...");
+        auto alive = m_alive;
+        std::string url = configs::api(path);
+        std::thread([alive, url, body, done, this] {
+            auto res = web::WebRequest().timeout(asp::Duration::fromSecs(15)).userAgent("ClickBeforeFrames").header("Content-Type", "application/json")
+                .bodyString(body).postSync(url);
+            std::string err;
+            if (!res.ok()) {
+                err = "Couldn't send it.";
+                if (auto j = res.json(); j.isOk()) {
+                    err = j.unwrap()["error"].asString().unwrapOr(err);
+                }
+            }
+            queueInMainThread([alive, err, done, this] {
+                if (!*alive) {
+                    return;
+                }
+                m_busy = false;
+                if (!err.empty()) {
+                    say(err);
+                    return;
+                }
+                Notification::create(done, NotificationIcon::Success)->show();
+                m_sort = "new";
+                loadList();
+            });
+        }).detach();
+    }
+};
+
 // alpha.31: Choose Macro: the macros of this level on every site, the player picks one
 class MacroPicker : public geode::Popup {
     int m_level = 0;
@@ -10783,6 +11453,8 @@ private:
 
     Theme m_t = currentTheme();
     bool m_light = Mod::get()->getSavedValue<bool>("ui-light", false);
+    // v3.2.2: Clean (the default): normal fonts and flat cards, no static. TV: the website's look.
+    bool m_clean = Mod::get()->getSavedValue<bool>("ui-clean", true);
     int m_bg = Mod::get()->getSavedValue<int>("ui-bg", 0);
     ccColor3B m_text { 232, 234, 255 };
     ccColor3B m_muted { 142, 148, 190 };
@@ -11064,6 +11736,9 @@ private:
         if (m_light) {
             roundRect(d, r, 9.f, cardFill(), 0.6f, col(m_t.main, 0.45f));
         }
+        else if (m_clean) {
+            roundRect(d, r, 9.f, col({ 34, 34, 42 }, 0.86f), 0.5f, col(m_t.main, 0.3f));
+        }
         else {
             // v3.2: an old TV like on the website: a dark case, a grey screen inside with scan lines
             roundRect(d, { r.origin.x - 1.5f, r.origin.y - 1.5f, r.size.width + 3.f, r.size.height + 3.f }, 10.5f, col({ 22, 21, 26 }, 0.97f), 0.6f,
@@ -11178,7 +11853,7 @@ private:
             return static_cast<float>((seed >> 8) & 0xffff) / 65535.f;
         };
         m_static = nullptr;
-        if (!m_light) {
+        if (!m_light && !m_clean) {
             // v3.2: TV static over the background, with scan lines, like the website
             m_static = CCSprite::createWithTexture(noiseTexture(), CCRect(0.f, 0.f, W, H));
             m_static->setAnchorPoint({ 0.f, 0.f });
@@ -11600,7 +12275,11 @@ private:
             }
             start = end + 1;
         }
-        button(m_pageMenu, "Export Report", menu_selector(BufferMenu::onCopyLog), { x + colW / 2.f, FOOT + 20.f }, colW - 16.f, true);
+        {
+            float hb = (colW - 22.f) / 2.f;  // v3.2.2: shared configs
+            button(m_pageMenu, "Configs", menu_selector(BufferMenu::onConfigs), { x + 8.f + hb / 2.f, FOOT + 20.f }, hb, true);
+            button(m_pageMenu, "Export Report", menu_selector(BufferMenu::onCopyLog), { x + 14.f + hb * 1.5f, FOOT + 20.f }, hb);
+        }
 
         float rx = x + colW + 6.f;
         card({ rx, FOOT + 6.f, colW, top - FOOT - 6.f }, "Autoplay", "for showcases");
@@ -11712,8 +12391,8 @@ private:
             label(m_page, i == 4 ? "Click & release" : "Click", 0.46f, m_text, { cx + 40.f, cy + rh / 2.f }, { 0.f, 0.5f });
             m_modeValues[i] = stepper({ cx + colW - 6.f, cy + rh / 2.f }, menu_selector(BufferMenu::onModeStep), i * 10);
         }
-        label(m_page, buf.perMode ? "Used now (Custom stage). Half-frame steps, up to 10 frames."
-                                  : "Pick Custom on the Stage page to use these. Half-frame steps, up to 10 frames.",
+        label(m_page, buf.perMode ? "Used now (Custom stage). Half-frame steps, up to 20 frames."
+                                  : "Pick Custom on the Stage page to use these. Half-frame steps, up to 20 frames.",
             0.36f, m_muted, { x + w / 2.f, FOOT + 12.f })->limitLabelWidth(w - 10.f, 0.36f, 0.15f);
         refreshModes();
     }
@@ -11735,6 +12414,18 @@ private:
             label(m_page, "Pause Menu Button", 0.48f, m_text, { x + 12.f, y + 3.5f }, { 0.f, 0.5f });
             label(m_page, "The heart button in the pause menu", 0.3f, m_muted, { x + 12.f, y - 5.f }, { 0.f, 0.5f });
             switchItem({ x + colW - 23.f, y }, Mod::get()->getSavedValue<bool>("pause-button", true), menu_selector(BufferMenu::onPauseButton), 0, &sw);
+            y -= 21.f;
+        }
+        {
+            // v3.2.2: the TV look (static, scan lines, the pixel font) is a choice now; Clean is the default
+            auto* d0 = CCDrawNode::create();
+            m_page->addChild(d0, 1);
+            roundRect(d0, { x + 5.f, y - 10.f, colW - 10.f, 20.f }, 6.f, m_light ? col({ 255, 255, 255 }, 0.6f) : col({ 255, 255, 255 }, 0.035f), 0.4f,
+                col(m_t.main, 0.25f));
+            label(m_page, "TV Style", 0.48f, m_text, { x + 12.f, y + 3.5f }, { 0.f, 0.5f });
+            label(m_page, "Static, scan lines and the site's pixel font", 0.3f, m_muted, { x + 12.f, y - 5.f }, { 0.f, 0.5f })
+                ->limitLabelWidth(colW - 50.f, 0.3f, 0.12f);
+            switchItem({ x + colW - 23.f, y }, !m_clean, menu_selector(BufferMenu::onTvStyle), 0, nullptr);
             y -= 21.f;
         }
         auto row = [&](char const* name) {
@@ -11979,7 +12670,8 @@ private:
     void applyLook() {
         m_t = currentTheme();
         m_light = Mod::get()->getSavedValue<bool>("ui-light", false);
-        s_siteFont = !m_light;
+        m_clean = Mod::get()->getSavedValue<bool>("ui-clean", true);
+        s_siteFont = !m_light && !m_clean;
         m_bg = Mod::get()->getSavedValue<int>("ui-bg", 0);
         if (m_light) {
             m_text = { 34, 28, 56 };
@@ -12164,6 +12856,11 @@ private:
         }
         s_tab = TAB_SETTINGS;
         rebuildPage();
+    }
+
+    void onTvStyle(CCObject*) {
+        Mod::get()->setSavedValue("ui-clean", !Mod::get()->getSavedValue<bool>("ui-clean", true));
+        wipe();
     }
 
     void onLight(CCObject*) {
@@ -12366,6 +13063,13 @@ private:
         }
     }
 
+    // v3.2.2
+    void onConfigs(CCObject*) {
+        if (auto* p = ConfigPicker::create()) {
+            p->show();
+        }
+    }
+
     // alpha.31
     void onChooseMacro(CCObject*) {
         if (auto* p = MacroPicker::create()) {
@@ -12470,10 +13174,20 @@ public:
 
     static BufferMenu* create() {
         // v3.2: the menu starts at half size once (the UI Scale buttons still go from 0.4x to 1.3x)
+        // (v3.2.1: on Android the menu stays at normal size: half size was too small on a phone;
+        // those who got 0.5x from v3.2.0 are set back to 1x once)
+#ifdef GEODE_IS_ANDROID
+        if (!Mod::get()->getSavedValue<bool>("ui-v321-android", false)) {
+            Mod::get()->setSavedValue("ui-scale", 1.f);
+            Mod::get()->setSavedValue("ui-v321-android", true);
+            Mod::get()->setSavedValue("ui-v32-scale", true);
+        }
+#else
         if (!Mod::get()->getSavedValue<bool>("ui-v32-scale", false)) {
             Mod::get()->setSavedValue("ui-scale", 0.5f);
             Mod::get()->setSavedValue("ui-v32-scale", true);
         }
+#endif
         auto* ret = new BufferMenu();
         if (ret->init()) {
             ret->autorelease();
@@ -13048,11 +13762,13 @@ class $modify(BufEffectGameObject, EffectGameObject) {
         if (buf.simulating) {
             return;
         }
-        if (buf.predictTriggers) {
+        bool track = buf.predictTriggers && (buf.enabled || autoplay.active) && GameManager::get()->m_playLayer &&
+                     static_cast<GJBaseGameLayer*>(GameManager::get()->m_playLayer) == layer;
+        if (track) {
             noteTriggerFire(layer, this);  // v2.84.2: any trigger with a target group, for the self-check
         }
         // v2.81: when a move (v2.83: or rotation) started, so a prediction can follow the rest of it
-        if ((m_objectID == 901 || m_objectID == 1346) && buf.predictTriggers && m_duration > 0.f && firedMoves.size() < 256) {
+        if (track && (m_objectID == 901 || m_objectID == 1346) && m_duration > 0.f && firedMoves.size() < 256) {
             firedMoves[this] = tickCount;
             startTriggerCheck(layer, this);  // v2.84
         }
@@ -13484,7 +14200,7 @@ namespace {
             };
             if (url.empty()) {
                 auto res = web::WebRequest()
-                    .timeout(std::chrono::seconds(15))
+                    .timeout(asp::Duration::fromSecs(15))
                     .userAgent("ClickBeforeFrames")
                     .header("Accept", "application/vnd.github+json")
                     .getSync(RELEASE_API);
@@ -13501,7 +14217,7 @@ namespace {
                 return fail("The latest release has no .geode file yet.");
             }
             auto file = web::WebRequest()
-                .timeout(std::chrono::seconds(120))
+                .timeout(asp::Duration::fromSecs(120))
                 .userAgent("ClickBeforeFrames")
                 .followRedirects(true)
                 .getSync(url);
@@ -13597,7 +14313,7 @@ namespace {
         std::thread([] {
             // test 90: the version uploaded on the CBF site's admin page comes first (GitHub otherwise)
             if (!std::string_view(online::URL).empty()) {
-                auto site = web::WebRequest().timeout(std::chrono::seconds(10)).userAgent("ClickBeforeFrames")
+                auto site = web::WebRequest().timeout(asp::Duration::fromSecs(10)).userAgent("ClickBeforeFrames")
                     .getSync(std::string(online::URL) + "/api/latest");
                 if (site.ok()) {
                     if (auto j = site.json(); j.isOk()) {
@@ -13629,7 +14345,7 @@ namespace {
                 }
             }
             auto res = web::WebRequest()
-                .timeout(std::chrono::seconds(10))
+                .timeout(asp::Duration::fromSecs(10))
                 .userAgent("ClickBeforeFrames")
                 .header("Accept", "application/vnd.github+json")
                 .getSync(RELEASE_API);
@@ -13652,7 +14368,7 @@ namespace {
             if (latest.isErr()) {
                 // a release named something else: the version inside its .geode decides
                 auto file = web::WebRequest()
-                    .timeout(std::chrono::seconds(60))
+                    .timeout(asp::Duration::fromSecs(60))
                     .userAgent("ClickBeforeFrames")
                     .followRedirects(true)
                     .getSync(url);
@@ -14028,12 +14744,24 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
             autoplay.plan.clear();
             autoplay.verifyAt = -1;
         }
+        if (!buf.simulating && button == 1 && GameManager::get()->m_playLayer &&
+            static_cast<GJBaseGameLayer*>(GameManager::get()->m_playLayer) == this && (!buf.injecting || autoplay.active)) {
+            playClickSound(down, buf.injecting);
+        }
         if (!buf.simulating && button == 1 && !buf.injecting) {
             auto* p1 = this->m_player1;
             if (down || (p1 && (p1->m_isDart || p1->m_isRobot))) {
                 finishDrift("");
             }
             recordRealInput(down, p1);
+            // v3.2.2: your press gets its alternate click 1/CPS later (one at a time: a new press
+            // moves it)
+            // (v3.2.2-alpha.2: wave and ship only)
+            bool altMode = p1 && (p1->m_isDart || p1->m_isShip);
+            if (down && buf.enabled && buf.altClick && altMode && !autoplay.active && !p1->m_isDead && !this->m_isPlatformer) {
+                buf.altAt = tickCount + std::max(1, st(240 / std::max(2, buf.altCps)));
+                buf.altPressAt = buf.altReleaseAt = -1;
+            }
         }
         if (!buf.simulating && button == 1 && !buf.injecting) {
             // v2.21 performance log: what this click cost, measured around the whole decision.

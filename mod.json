@@ -1,12 +1,12 @@
 {
-	"geode": "5.11.2",
+	"geode": "6.0.0",
 	"gd": {
-		"win": "2.2081",
-		"android": "2.2081",
-		"mac": "2.2081",
-		"ios": "2.2081"
+		"win": "2.2091",
+		"android": "2.2091",
+		"mac": "2.2091",
+		"ios": "2.2091"
 	},
-	"version": "v3.2.0",
+	"version": "v3.2.2-alpha.7",
 	"id": "basu.input-buffer",
 	"name": "Click Before Frames",
 	"developer": "BASU",
@@ -18,7 +18,7 @@
 			"description": "Max delay for the CUSTOM stage (key 6), all modes except wave. 4 ticks = 1 frame at 60fps.",
 			"default": 40,
 			"min": 1,
-			"max": 64
+			"max": 80
 		},
 		"custom-wave-ticks": {
 			"type": "int",
@@ -26,7 +26,7 @@
 			"description": "Max delay for the CUSTOM stage (key 6) while in wave.",
 			"default": 20,
 			"min": 0,
-			"max": 64
+			"max": 80
 		},
 		"sim-budget-ms": {
 			"type": "float",
@@ -189,6 +189,65 @@
 			"description": "When you're not holding and doing nothing would crash within the auto-release window, but a click right now (with your usual hold) is fully safe, the mod clicks for you. Your own click, if it still comes, is ignored. Cube, ball, UFO, robot, spider and swing (not wave / ship). Practice mode only, unless 'Auto-release in normal runs' is on; then AUTO INPUTS ON shows on screen. Runs with this aren't legit.",
 			"default": false
 		},
+		"alt-click": {
+			"type": "bool",
+			"name": "Alternate Click",
+			"description": "In wave and ship, each press of yours gets a second click a moment later, like a second finger alternating with you: press at half the speed and you get the full CPS. The gap comes from Alternate Click CPS (8 CPS: the extra click 1/8 s after yours). The extra clicks aren't yours, so AUTO INPUTS ON shows on screen while it's on; runs with it aren't legit.",
+			"default": false
+		},
+		"alt-click-cps": {
+			"type": "int",
+			"name": "Alternate Click CPS",
+			"description": "The click speed the alternate click aims for: its extra click comes 1/CPS of a second after each of your presses (4 CPS: 0.25 s later, 5: 0.2 s, 8: 0.125 s).",
+			"default": 8,
+			"min": 2,
+			"max": 30,
+			"control": {
+				"slider": true,
+				"slider-step": 1,
+				"input": true,
+				"arrows": true,
+				"arrow-step": 1
+			}
+		},
+		"click-sounds": {
+			"type": "bool",
+			"name": "Click Sounds",
+			"description": "A click sound each time you press (and let go, if Release Sounds is on) in a level. The sound plays the moment you click, even when the buffer delays the input.",
+			"default": false
+		},
+		"click-sound-pack": {
+			"type": "string",
+			"name": "Click Sound",
+			"description": "Mouse, Soft, Keyboard or Pop. Custom: put click-down.ogg (and click-up.ogg for releases; .mp3 or .wav work too) in this mod's config folder (Geode > this mod > the folder button).",
+			"default": "Mouse",
+			"one-of": ["Mouse", "Soft", "Keyboard", "Pop", "Custom"]
+		},
+		"click-sound-volume": {
+			"type": "int",
+			"name": "Click Sound Volume",
+			"description": "How loud the click sounds are, in percent.",
+			"default": 70,
+			"min": 0,
+			"max": 100,
+			"control": {
+				"slider": true,
+				"slider-step": 5,
+				"input": true
+			}
+		},
+		"click-sound-release": {
+			"type": "bool",
+			"name": "Release Sounds",
+			"description": "A (quieter) sound when you let go too.",
+			"default": true
+		},
+		"click-sound-autoplay": {
+			"type": "bool",
+			"name": "Click Sounds for Autoplay",
+			"description": "Autoplay's clicks make the sound too (for showcases).",
+			"default": true
+		},
 		"level-memory": {
 			"type": "bool",
 			"name": "Level memory (learns from your runs)",
@@ -231,7 +290,7 @@
 			"description": "Ship's own max delay, used instead of the stage (key 6). Ship has momentum, so small delays are enough and big ones feel laggy. 4 ticks = 1 frame at 60fps.",
 			"default": 4,
 			"min": 0,
-			"max": 16
+			"max": 80
 		},
 		"orb-timing": {
 			"type": "bool",
@@ -534,6 +593,9 @@
 	"resources": {
 		"sprites": [
 			"resources/*.png"
+		],
+		"files": [
+			"resources/sounds/*.ogg"
 		],
 		"fonts": {
 			"orbitron": {
